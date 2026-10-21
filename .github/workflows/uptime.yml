@@ -1,0 +1,69 @@
+# Uptime check for Publishia: every 5 minutes, GitHub opens each site and
+# fails this run when one doesn't answer (3 tries, 20 s apart). A failed run =
+# an email from GitHub to whoever last changed this file's schedule.
+#
+# The sites are in the repository secret UPTIME_SITES, one per line:
+#   <short name> <url>       e.g.  app https://app.example.com/api/health?worker=1
+# Kept secret so this public repo doesn't list clients' domains; every URL is
+# masked in the logs, only the short name shows.
+#
+# GitHub pauses schedules in public repos after 60 days without commits:
+# the monthly keep-alive job commits a date to keepalive.txt.
+
+name: Uptime
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event.schedule != '17 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check every site
+        env:
+          SITES: ${{ secrets.UPTIME_SITES }}
+        run: |
+          set -u
+          if [ -z "$SITES" ]; then echo "::error::The UPTIME_SITES secret is empty."; exit 1; fi
+          while read -r name url; do [ -n "${url:-}" ] && echo "::add-mask::$url"; done <<< "$SITES"
+          down=""
+          while read -r name url; do
+            [ -z "${url:-}" ] && continue
+            ok=""; code=""
+            for try in 1 2 3; do
+              code=$(curl -s -o /dev/null -L -m 20 -w '%{http_code}' -A "PublishiaUptime/1.0" "$url" || echo "no answer")
+              case "$code" in 2*|3*) ok=1; break ;; esac
+              sleep 20
+            done
+            if [ -n "$ok" ]; then echo "OK    $name ($code)"; else echo "::error::DOWN  $name — $code"; down="$down $name"; fi
+          done <<< "$SITES"
+          if [ -n "$down" ]; then
+            echo "### Down:$down" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "All sites up." >> "$GITHUB_STEP_SUMMARY"
+
+  keepalive:
+    if: github.event.schedule == '17 3 1 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          date -u +%Y-%m-%d > keepalive.txt
+          git config user.name "publishia-uptime"
+          git config user.email "publishia-uptime@users.noreply.github.com"
+          git add keepalive.txt
+          git commit -q -m "Keep the schedule active" || exit 0
+          git push -q
